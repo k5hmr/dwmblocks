@@ -1,17 +1,25 @@
-//Modify this file to change what commands output to your statusbar, and recompile using the make command.
+// Modify this file to change what commands output to your statusbar, and
+// recompile using the make command.
 static const Block blocks[] = {
-	/*Icon*/	/*Command*/		/*Update Interval*/	/*Update Signal*/
-	{"",		"vpn",			5,		0},
-	{"",		"network",			1,		0},
-	{"",		"gpu_usage",			5,		0},
-	{"",		"cpu_usage",			5,		0},
-	{"",		"memory_usage",			5,		0},
-	{"",		"battery",			60,		0},
-	{"",		"get_brightness",		0,		6},
-	{"",		"get_volume",			0,		10},
-	{"",		"get_date",			60,		0},
+    /*Icon*/ /*Command*/ /*Update Interval*/ /*Update Signal*/
+
+    {"", "vpnstats", 5, 5},
+    {"", "sb-pacpackages", 0, 8},
+    {"", "sb-internet", 5, 4},
+    {"", "sb-battery", 5, 3},
+    {"", "sb-volume", 0, 10},
+    {"", "sb-clock", 60, 1},
+    // {"",		"network",			1,		0},
+    // {"",		"gpu_usage",			5,		0},
+    // {"",		"cpu_usage",			5,		0},
+    // {"",		"memory_usage",			5,		0},
+    // {"", "battery", 60, 0},
+    // {"", "get_brightness", 0, 6},
+    // {"", "get_volume", 0, 10},
+    // {"", "get_date", 60, 0},
 };
 
-//sets delimeter between status commands. NULL character ('\0') means no delimeter.
+// sets delimeter between status commands. NULL character ('\0') means no
+// delimeter.
 static char delim[] = " | ";
 static unsigned int delimLen = 5;

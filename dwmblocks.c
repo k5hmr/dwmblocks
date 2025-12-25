@@ -2,6 +2,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/wait.h>
 #include <unistd.h>
 #ifndef NO_X
 #include <X11/Xlib.h>
@@ -24,17 +25,19 @@ typedef struct {
   unsigned int interval;
   unsigned int signal;
 } Block;
+
 #ifndef __OpenBSD__
 void dummysighandler(int num);
 #endif
-void sighandler(int num);
 void getcmds(int time);
 void getsigcmds(unsigned int signal);
 void setupsignals();
-void sighandler(int signum);
+void sighandler(int signum, siginfo_t *si, void *ucontext);
+void buttonhandler(int sig, siginfo_t *si, void *ucontext);
 int getstatus(char *str, char *last);
 void statusloop();
 void termhandler(int signum);
+void chldhandler(int signum);
 void pstdout();
 #ifndef NO_X
 void setroot();
@@ -51,29 +54,53 @@ static void (*writestatus)() = pstdout;
 
 static char statusbar[LENGTH(blocks)][CMDLENGTH] = {0};
 static char statusstr[2][STATUSLENGTH];
+static char exportstring[CMDLENGTH + 16] = "export BUTTON=-;";
+static int button = 0;
 static int statusContinue = 1;
-static int returnStatus = 0;
 
 // opens process *cmd and stores output in *output
 void getcmd(const Block *block, char *output) {
-  strcpy(output, block->icon);
-  FILE *cmdf = popen(block->command, "r");
+  char tempstatus[CMDLENGTH] = {0};
+  
+  if (block->signal) {
+    output[0] = block->signal;
+    output++;
+  }
+  
+  strcpy(tempstatus, block->icon);
+  char *cmd;
+  FILE *cmdf;
+  
+  if (button) {
+    cmd = strcat(exportstring, block->command);
+    cmd[14] = '0' + button;
+    button = 0;
+    cmdf = popen(cmd, "r");
+    cmd[16] = '\0';
+  } else {
+    cmd = block->command;
+    cmdf = popen(cmd, "r");
+  }
+  
   if (!cmdf)
     return;
+    
   int i = strlen(block->icon);
-  fgets(output + i, CMDLENGTH - i - delimLen, cmdf);
-  i = strlen(output);
-  if (i == 0) {
-    // return if block and command output are both empty
-    pclose(cmdf);
-    return;
+  fgets(tempstatus + i, CMDLENGTH - i - delimLen, cmdf);
+  i = strlen(tempstatus);
+  
+  // if block and command output are both not empty
+  if (i != 0) {
+    // only chop off newline if one is present at the end
+    i = tempstatus[i - 1] == '\n' ? i - 1 : i;
+    if (delim[0] != '\0' && i) {
+      strncpy(tempstatus + i, delim, delimLen);
+    } else {
+      tempstatus[i++] = '\0';
+    }
   }
-  // only chop off newline if one is present at the end
-  i = output[i - 1] == '\n' ? i - 1 : i;
-  if (delim[0] != '\0') {
-    strncpy(output + i, delim, delimLen);
-  } else
-    output[i++] = '\0';
+  
+  strcpy(output, tempstatus);
   pclose(cmdf);
 }
 
@@ -96,16 +123,29 @@ void getsigcmds(unsigned int signal) {
 }
 
 void setupsignals() {
-#ifndef __OpenBSD__
-  /* initialize all real time signals with dummy handler */
-  for (int i = SIGRTMIN; i <= SIGRTMAX; i++)
-    signal(i, dummysighandler);
-#endif
-
+  struct sigaction sa;
+  
+  // Initialize the sigaction struct
+  memset(&sa, 0, sizeof(sa));
+  sigemptyset(&sa.sa_mask);
+  
+  // Setup real-time signal handlers for block signals
+  sa.sa_sigaction = sighandler;
+  sa.sa_flags = SA_SIGINFO;
+  
   for (unsigned int i = 0; i < LENGTH(blocks); i++) {
-    if (blocks[i].signal > 0)
-      signal(SIGMINUS + blocks[i].signal, sighandler);
+    if (blocks[i].signal > 0) {
+      sigaction(SIGMINUS + blocks[i].signal, &sa, NULL);
+      sigaddset(&sa.sa_mask, SIGRTMIN + blocks[i].signal);
+    }
   }
+  
+  // Setup SIGUSR1 handler for button clicks
+  memset(&sa, 0, sizeof(sa));
+  sigemptyset(&sa.sa_mask);
+  sa.sa_sigaction = buttonhandler;
+  sa.sa_flags = SA_SIGINFO;
+  sigaction(SIGUSR1, &sa, NULL);
 }
 
 int getstatus(char *str, char *last) {
@@ -119,8 +159,7 @@ int getstatus(char *str, char *last) {
 
 #ifndef NO_X
 void setroot() {
-  if (!getstatus(statusstr[0],
-                 statusstr[1])) // Only set root if text has changed.
+  if (!getstatus(statusstr[0], statusstr[1])) // Only set root if text has changed.
     return;
   XStoreName(dpy, root, statusstr[0]);
   XFlush(dpy);
@@ -136,11 +175,49 @@ int setupX() {
   root = RootWindow(dpy, screen);
   return 1;
 }
+
+void buttonhandler(int sig, siginfo_t *si, void *ucontext) {
+  button = si->si_value.sival_int & 0xff;
+  int signal = si->si_value.sival_int >> 8;
+  
+  if (fork() == 0) {
+    // Child process
+#ifndef NO_X
+    if (dpy)
+      close(ConnectionNumber(dpy));
+#endif
+    
+    const Block *current;
+    unsigned int i;
+    for (i = 0; i < LENGTH(blocks); i++) {
+      current = blocks + i;
+      if (current->signal == signal)
+        break;
+    }
+    
+    if (i < LENGTH(blocks)) {
+      char shcmd[1024];
+      snprintf(shcmd, sizeof(shcmd), "%s", blocks[i].command);
+      
+      char buttonstr[2] = {'0' + button, '\0'};
+      setenv("BUTTON", buttonstr, 1);
+      
+      char *cmd[] = {"/bin/sh", "-c", shcmd, NULL};
+      setsid();
+      execvp(cmd[0], cmd);
+      perror(cmd[0]);
+    }
+    exit(EXIT_SUCCESS);
+  }
+  
+  // Parent process updates the status
+  getsigcmds(signal);
+  writestatus();
+}
 #endif
 
 void pstdout() {
-  if (!getstatus(statusstr[0],
-                 statusstr[1])) // Only write out if text has changed.
+  if (!getstatus(statusstr[0], statusstr[1])) // Only write out if text has changed.
     return;
   printf("%s\n", statusstr[0]);
   fflush(stdout);
@@ -155,7 +232,7 @@ void statusloop() {
     writestatus();
     if (!statusContinue)
       break;
-    sleep(1.0);
+    sleep(1);
   }
 }
 
@@ -164,12 +241,43 @@ void statusloop() {
 void dummysighandler(int signum) { return; }
 #endif
 
-void sighandler(int signum) {
-  getsigcmds(signum - SIGPLUS);
-  writestatus();
+void sighandler(int signum, siginfo_t *si, void *ucontext) {
+  if (si->si_value.sival_int) {
+    pid_t parent = getpid();
+    if (fork() == 0) {
+#ifndef NO_X
+      if (dpy)
+        close(ConnectionNumber(dpy));
+#endif
+      unsigned int i;
+      for (i = 0; i < LENGTH(blocks) && blocks[i].signal != signum - SIGRTMIN; i++)
+        ;
+
+      if (i < LENGTH(blocks)) {
+        char shcmd[1024];
+        snprintf(shcmd, sizeof(shcmd), "%s; kill -%d %d", blocks[i].command,
+                SIGRTMIN + blocks[i].signal, parent);
+        char *cmd[] = {"/bin/sh", "-c", shcmd, NULL};
+        char buttonstr[2] = {'0' + si->si_value.sival_int, '\0'};
+        setenv("BUTTON", buttonstr, 1);
+        setsid();
+        execvp(cmd[0], cmd);
+        perror(cmd[0]);
+      }
+      exit(EXIT_SUCCESS);
+    }
+  } else {
+    getsigcmds(signum - SIGPLUS);
+    writestatus();
+  }
 }
 
 void termhandler(int signum) { statusContinue = 0; }
+
+void chldhandler(int signum) {
+  while (0 < waitpid(-1, NULL, WNOHANG))
+    ;
+}
 
 int main(int argc, char **argv) {
   for (int i = 0; i < argc; i++) { // Handle command line arguments
@@ -186,6 +294,7 @@ int main(int argc, char **argv) {
   delim[delimLen++] = '\0';
   signal(SIGTERM, termhandler);
   signal(SIGINT, termhandler);
+  signal(SIGCHLD, chldhandler);
   statusloop();
 #ifndef NO_X
   XCloseDisplay(dpy);
